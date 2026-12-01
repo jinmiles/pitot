@@ -42,9 +42,11 @@ pub fn run() {
         let (bounds, display_id) = initial_bounds(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // The window draws its own title bar (`Panel::header`): Windows keeps the window's frame, shadow, and
+            // rounded corners, and the title for the taskbar and Alt+Tab.
             titlebar: Some(TitlebarOptions {
                 title: Some("Pitot".into()),
-                appears_transparent: false,
+                appears_transparent: true,
                 traffic_light_position: None,
             }),
             focus: true,

@@ -8,10 +8,12 @@ own executable again with `--window`.
 
 ## What it shows
 
-- **Header**: *Pitot* and its version, small and dimmed beside it (the installed version when Pitot is installed,
-  else the version it was built as), whether the overlay runs, and *Quit Pitot* on the right. While a downloaded
-  update waits, an *Update to vX.Y.Z* button sits below it ([Updates](#updates)). Both stay in place; the
-  sections below them scroll when they do not fit.
+- **Header**, which is the window's title bar: the window draws it in place of Windows' own. Its first line has
+  *Pitot* and its version, small and dimmed beside it (the installed version when Pitot is installed, else the
+  version it was built as), and the minimize and close buttons in the corner; its second line says whether the
+  overlay runs, with *Quit Pitot* on the right. Both lines, except the buttons, drag the window. While a
+  downloaded update waits, an *Update to vX.Y.Z* button sits below it ([Updates](#updates)). Both stay in place;
+  the sections below them scroll when they do not fit.
 - **Overlay**: whether the overlay runs, with *Show widgets* (off is the tray menu's *Hide widgets*) and *Move
   widgets* (the tray menu's *Move widgets*, which places and resizes widgets with the mouse and snaps them to the
   display's edges and to each other: see
@@ -81,6 +83,16 @@ The window follows the widgets' [design language](design-language.md), with the 
   radio button and its row (at 14%), the filled part of a slider, a focus ring, and the one button that acts
   (*Start*, *Update to vX.Y.Z*). The overlay's state is a green or red dot (`GAIN`, `LOSS`), as is a problem.
 - Corners rounded by 4 px, no shadows, spacing on the 4 px grid (16 px from the window's edges, 12 px inside a row).
+- The title bar's minimize and close buttons are drawn as Windows 11 draws its own: 46 x 32 px, the glyphs of
+  Windows' icon font (Segoe MDL2 Assets), a lighter background under the pointer, and Windows' red (`#C42B1C`)
+  under it for close.
+
+The title bar is GPUI's on Windows: with `appears_transparent`, GPUI removes Windows' title bar and keeps the
+window's frame, shadow, and rounded corners, and the title (*Pitot*) for the taskbar and Alt+Tab. For each point
+the pointer is over, GPUI tells Windows what the window draws there (`window_control_area`): the title and state
+lines are the caption, so Windows moves the window by them as by its own title bar; the two buttons are Windows'
+minimize and close buttons, so Windows acts on their clicks (close sends `WM_CLOSE`, handled as before). *Quit Pitot* sits beside the caption, not on it, as a press on the caption would
+start a move before reaching it.
 
 The controls (switches, sliders, radio buttons, buttons, the scrollbar) are those of
 [gpui-component](https://github.com/longbridge/gpui-component), the component library of GPUI Kit (Longbridge,
@@ -127,7 +139,7 @@ option `PITOT_UPDATE_SOURCE`.
 | *Open Pitot* in the tray icon's right-click menu | The same |
 | Starting `pitot.exe` again while the overlay runs | The same; the second overlay exits at once |
 | Starting `pitot.exe --window` while the window is open | Brings the open window to the front; the second one exits at once |
-| The window's close button (X) or Alt+F4 | Closes the window; the overlay keeps running in the tray |
+| The title bar's close button (X) or Alt+F4 | Closes the window; the overlay keeps running in the tray |
 | `WM_CLOSE` to the window, for example from another program | Closes the window |
 | The overlay quits (*Quit Pitot*, the tray's Quit, or `WM_CLOSE` to its windows) | The window closes too, except while it installs an update |
 

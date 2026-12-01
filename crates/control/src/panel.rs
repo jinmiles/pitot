@@ -5,7 +5,7 @@
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Window, div, prelude::*, px,
+    Styled, Subscription, Window, WindowControlArea, div, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::radio::Radio;
@@ -466,16 +466,24 @@ impl Panel {
         cx.notify();
     }
 
-    /// The title, the version, and the overlay's state, with *Quit Pitot* on the right. It stays in view while the
-    /// sections below it scroll.
+    /// The window's title bar, drawn by the window itself in place of Windows' own: the title and the version, with
+    /// the minimize and close buttons in the corner, then the overlay's state, with *Quit Pitot* on the right. It
+    /// stays in view while the sections below it scroll.
+    ///
+    /// The window is dragged by the title and the state line. Windows learns which part is which from GPUI's hit
+    /// test (`window_control_area`), so the buttons are kept beside the dragging areas, not inside them: a press on
+    /// a dragging area starts Windows' move before the press reaches an element on it.
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let dot = if self.overlay.is_running() {
             style::running()
         } else {
             style::stopped()
         };
-        let title = v_flex()
-            .gap(px(4.0))
+        let title = h_flex()
+            .flex_1()
+            .h_full()
+            .pl(style::gutter())
+            .window_control_area(WindowControlArea::Drag)
             .child(
                 h_flex()
                     .items_baseline()
@@ -487,15 +495,17 @@ impl Panel {
                             .child("Pitot"),
                     )
                     .child(dim_text(self.version.clone())),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.0))
-                    .text_size(style::small_size())
-                    .text_color(style::text_dim())
-                    .child(div().size(px(8.0)).rounded_full().bg(dot))
-                    .child(self.overlay.status()),
             );
+        let state = h_flex()
+            .flex_1()
+            .h_full()
+            .gap(px(8.0))
+            .pl(style::gutter())
+            .window_control_area(WindowControlArea::Drag)
+            .text_size(style::small_size())
+            .text_color(style::text_dim())
+            .child(div().size(px(8.0)).rounded_full().bg(dot))
+            .child(self.overlay.status());
         let quit = Button::new("quit")
             .label("Quit Pitot")
             .outline()
@@ -505,14 +515,21 @@ impl Panel {
                 platform::send_to_overlay(OverlayCommand::Quit);
                 cx.quit();
             }));
-        h_flex()
-            .items_start()
-            .justify_between()
-            .px(style::gutter())
-            .pt(style::gutter())
-            .pb(px(12.0))
-            .child(title)
-            .child(quit)
+        v_flex()
+            .child(
+                h_flex()
+                    .h(style::title_bar_height())
+                    .child(title)
+                    .child(caption_button(Caption::Minimize))
+                    .child(caption_button(Caption::Close)),
+            )
+            .child(
+                h_flex()
+                    .h(px(40.0))
+                    .pb(px(4.0))
+                    .child(state)
+                    .child(div().px(style::gutter()).child(quit)),
+            )
     }
 
     fn overlay_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -745,6 +762,52 @@ impl Render for Panel {
             .child(top)
             .child(sections)
     }
+}
+
+/// A button of the title bar's corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Caption {
+    Minimize,
+    Close,
+}
+
+/// A title bar button as Windows 11 draws its own: 46 px wide, the full height of the bar, a 10 px glyph of Windows'
+/// icon font, a lighter background under the pointer, and red under it for close. It has no click handler: GPUI
+/// tells Windows that the area is the minimize or close button, and Windows acts on the click, as for its own
+/// title bar (close sends `WM_CLOSE`, which the window handles as before).
+fn caption_button(caption: Caption) -> impl IntoElement {
+    let (id, glyph, area) = match caption {
+        Caption::Minimize => ("minimize", style::GLYPH_MINIMIZE, WindowControlArea::Min),
+        Caption::Close => ("close", style::GLYPH_CLOSE, WindowControlArea::Close),
+    };
+    let close = caption == Caption::Close;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(46.0))
+        .h_full()
+        .font_family(style::ICON_FONT)
+        .text_size(px(10.0))
+        .text_color(style::text())
+        .window_control_area(area)
+        .hover(move |s| {
+            if close {
+                s.bg(style::close_hover()).text_color(gpui::white())
+            } else {
+                s.bg(style::hover())
+            }
+        })
+        .active(move |s| {
+            if close {
+                s.bg(style::close_pressed()).text_color(gpui::white())
+            } else {
+                s.bg(style::pressed())
+            }
+        })
+        .child(glyph)
 }
 
 /// A slider's value as a whole percent.

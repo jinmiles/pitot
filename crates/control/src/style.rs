@@ -8,6 +8,11 @@ use gpui_component::{Theme, ThemeMode};
 pub const FONT: &str = "Segoe UI";
 /// For text laid out in columns, such as a parse error with carets under its column. Installed with every Windows.
 pub const MONO_FONT: &str = "Consolas";
+/// Windows' icon font, which has the glyphs of its own title bar buttons. Installed with Windows 10 and 11.
+pub const ICON_FONT: &str = "Segoe MDL2 Assets";
+/// `ChromeMinimize` and `ChromeClose` of [`ICON_FONT`].
+pub const GLYPH_MINIMIZE: &str = "\u{E921}";
+pub const GLYPH_CLOSE: &str = "\u{E8BB}";
 
 /// Window size in the UI framework's pixels (scaled with the display).
 pub const WINDOW_WIDTH: f32 = 420.0;
@@ -34,6 +39,10 @@ const KNOB: u32 = 0xFF_FFFF;
 const AMBER: u32 = 0xFF_AA33;
 const AMBER_HOVER: u32 = 0xFF_B954;
 const AMBER_ACTIVE: u32 = 0xE8_9A2E;
+/// The close button under the pointer and pressed: the red of Windows 11's own title bar, which people look for
+/// there, rather than the palette's red for a loss.
+const CLOSE_HOVER: u32 = 0xC4_2B1C;
+const CLOSE_PRESSED: u32 = 0xA3_2418;
 const GAIN: u32 = 0x5C_C98F;
 const LOSS: u32 = 0xEE_6B60;
 
@@ -120,6 +129,14 @@ pub fn text_dim() -> Rgba {
     rgb(DIM)
 }
 
+pub fn close_hover() -> Rgba {
+    rgb(CLOSE_HOVER)
+}
+
+pub fn close_pressed() -> Rgba {
+    rgb(CLOSE_PRESSED)
+}
+
 pub fn running() -> Rgba {
     rgb(GAIN)
 }
@@ -143,6 +160,12 @@ pub fn text_size() -> Pixels {
 
 pub fn small_size() -> Pixels {
     px(12.0)
+}
+
+/// The title bar's first line, with the title and the minimize and close buttons: as tall as Windows 11's own
+/// title bar.
+pub fn title_bar_height() -> Pixels {
+    px(32.0)
 }
 
 /// Space from the window's edges to the content.
