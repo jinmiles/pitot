@@ -16,10 +16,10 @@ own executable again with `--window`.
   widgets* (the tray menu's *Move widgets*, which places and resizes widgets with the mouse and snaps them to the
   display's edges and to each other: see
   [Moving and resizing widgets](configuration.md#moving-and-resizing-widgets)). A change on either side shows on
-  the other at once. When no overlay runs, a *Start the overlay* row starts the overlay (`pitot.exe` without
-  arguments).
-- **Display**: where the widgets show. One row per choice, with a round mark on the right that is filled, and a
-  tinted row, for the current one:
+  the other at once. When no overlay runs, the section says so, with a *Start* button that starts the overlay
+  (`pitot.exe` without arguments).
+- **Display**: where the widgets show. One row per choice, with a radio button on the left; the current one's is
+  filled with the accent and its row is tinted with it. A click anywhere on a row chooses it:
   - *Primary display (follow Windows)*, with which display that is now (*Now Display 1 · DELL P2419H*). It leaves
     `[general] monitor` out, so the widgets follow Windows' primary display.
   - *Display 1*, *Display 2*, ...: every connected display in Pitot's order (left to right, then top to bottom;
@@ -42,17 +42,17 @@ own executable again with `--window`.
   [Background opacity](configuration.md#background-opacity) for what counts as background). A click on the track
   sets it, and dragging the knob moves it; the widgets follow at once, also outside the window while the button
   is held. Releasing the button saves `[general] background_opacity` into `config.toml` in place. After a click,
-  the slider has the focus (a ring around its knob), and the arrow keys move it by 1% (Shift: 10%), Page Up and
-  Page Down by 10%, Home and End to 0% and 100%; each key's release saves. Without a running overlay the slider
-  only saves, and the overlay starts with that value. When the window loses the focus mid-move, the value is
-  saved then.
+  or with Tab, the slider has the focus (a ring around its knob), and the arrow keys move it by 1%, Page Up and
+  Page Down by 10%, Home and End to 0% and 100%; each key press saves. Without a running overlay the slider only
+  saves, and the overlay starts with that value. When the window loses the focus mid-move, the value is saved
+  then.
 
   *Text size* below it is the same kind of slider, from 70% to 150% in steps of 5 with its percent shown, for the
   text of every widget at once, with the rows, columns, and spacing laid out from it; the widgets keep their
   size, so larger text fits fewer rows (see [Text size](configuration.md#text-size)). While it moves, the widgets
   are laid out at each step at once; releasing it saves `[general] text_size` in place. With the focus, the arrow
-  keys move it a step (Shift: two), Page Up and Page Down two steps, Home and End to 70% and 150%; a value between
-  steps written in the file by hand moves to the next step in the key's direction.
+  keys move it a step, Page Up and Page Down ten steps (as far as an end), Home and End to 70% and 150%; a value
+  between steps written in the file by hand lands on a step at the first key.
 - **Widgets**: one switch per widget, for every widget of the overlay's [list](widgets.md) in its order, with
   the label the list gives it (the window reads the list from `pitot-overlay`, so a new widget needs no change
   here). A switch writes that widget's `enabled` into `%APPDATA%\Pitot\config.toml`
@@ -67,10 +67,25 @@ own executable again with `--window`.
   below it about the updates ([Updates](#updates)).
 - **Quit Pitot** (in the header): quits the overlay and closes the window.
 
-A problem, such as a configuration file that does not parse, shows in red below the header.
+A problem, such as a configuration file that does not parse, shows in red below the header; a parse error, which
+points at its column with a line of carets, in a monospace font (Consolas) so the carets line up.
 
-The look is plain for now. Colors and sizes are in `crates/control/src/style.rs`, and the layout is in
-`crates/control/src/panel.rs`, so a redesign changes those two files.
+## Look
+
+The window follows the widgets' [design language](design-language.md), with the window's own sizes:
+
+- Segoe UI at 14 px for labels and 12 px for details and section titles; the title is 18 px.
+- Surfaces and text without a hue: the widgets' panel color (`#141414`) as the background, a card (`#1C1C1C`)
+  per section with a divider (`#2A2A2A`) between its rows, text in `#F2F2F2`, details in `#A3A3A3`.
+- One color, the player's amber (`#FFAA33`), for what is on or chosen: a switch that is on, the chosen display's
+  radio button and its row (at 14%), the filled part of a slider, a focus ring, and the one button that acts
+  (*Start*, *Update to vX.Y.Z*). The overlay's state is a green or red dot (`GAIN`, `LOSS`), as is a problem.
+- Corners rounded by 4 px, no shadows, spacing on the 4 px grid (16 px from the window's edges, 12 px inside a row).
+
+The controls (switches, sliders, radio buttons, buttons, the scrollbar) are those of
+[gpui-component](https://github.com/longbridge/gpui-component), the component library of GPUI Kit (Longbridge,
+Apache-2.0). `crates/control/src/style.rs` sets the library's theme to these colors, font, and corners once at
+start, and holds the values the layout uses; the layout is in `crates/control/src/panel.rs`.
 
 ## Updates
 
@@ -175,6 +190,18 @@ window thread's messages). Its HLSL shaders are compiled at build time in releas
 `fxc.exe` (found in `PATH`, the SDK, or `GPUI_FXC_PATH`), as GPUI 0.2.2 did, so release binaries carry their
 bytecode; debug builds compile them at run time with `d3dcompiler_47.dll`, which Windows ships. The
 `runtime_shaders` feature that gpui-kit enables only changes macOS.
+
+The window's controls come from `gpui-component` 0.10.0 (pinned exactly, as it moves with the `gpui-pre`
+snapshot), taken directly rather than through the `gpui-kit` crate, which would also turn on GPUI platform features
+for the whole executable, the overlay's GPUI included. `gpui-component` turns on `gpui-pre`'s default features
+(`font-kit`, `wayland`, `x11`), which on Windows change only lint attributes. It brings about 70 crates into the
+window's code, among them `smol`, `notify`, `lsp-types`, `markdown`, `html5ever`, `ropey`, and `rust-i18n`, for
+components the window does not use; nothing in the overlay's library depends on them (CI checks that
+`pitot-overlay` has no async runtime). Compared with 0.1.7, the executable grew from 10.28 to 15.41 MB (code
+8.06 to 12.25 MB, read-only data 1.94 to 2.79 MB), its imported and delay-loaded DLLs are the same, and its
+writable data, which the overlay's process commits when it maps the executable, grew by 4.9 KB (134,976 to
+139,952 bytes). The overlay's process maps the rest without running it; the overlay is measured at the next
+release.
 
 The overlay and the window are one executable, so the overlay's process maps the window's code without running
 it. Compared with the overlay's own executable in 0.1.3, measured on the lab PC (when the overlay still drew with

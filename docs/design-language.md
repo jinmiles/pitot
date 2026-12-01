@@ -1,7 +1,8 @@
 # Design language
 
 How the overlay's widgets look: one font and one palette, kept as plain as possible. A widget sits on top of the
-sim, so it has to be read at a glance and must not compete with the picture behind it.
+sim, so it has to be read at a glance and must not compete with the picture behind it. The Pitot window uses the
+same font, surfaces, amber, and corners ([its look](control-window.md#look)).
 
 ## Font
 

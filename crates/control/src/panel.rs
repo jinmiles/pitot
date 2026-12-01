@@ -1,16 +1,18 @@
 //! What the window shows and what clicks do: the overlay's switches, the display the widgets show on, the
-//! background opacity and text size sliders, one switch per widget, updates, and Quit.
-
-use std::cell::Cell;
-use std::rc::Rc;
+//! background opacity and text size sliders, one switch per widget, updates, and Quit. Drawn with the component
+//! library's controls in the window's look ([`style`]): a header, then a card per section.
 
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{
-    App, Bounds, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity, FocusHandle,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, SharedString, Stateful, Styled, Subscription,
-    Window, canvas, div, prelude::*, px, relative,
+    AnyElement, ClickEvent, Context, Div, Entity, IntoElement, ParentElement, Render, SharedString,
+    Styled, Subscription, Window, div, prelude::*, px,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::radio::Radio;
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
+use gpui_component::switch::Switch;
+use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use pitot_overlay::config;
 use pitot_overlay::platform::{self, ControlEvent, ControlLink, OverlayCommand};
 use velopack::UpdateInfo;
@@ -18,15 +20,6 @@ use velopack::UpdateInfo;
 use crate::model::{self, Overlay, Update};
 use crate::style;
 use crate::updates::{self, Event, Updater};
-
-/// How a slider is being moved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Adjusting {
-    /// Dragged with the left button.
-    Mouse,
-    /// Stepped with the keys while it has the focus.
-    Keys,
-}
 
 /// A setting of the Appearance section, each with its own slider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,13 +37,6 @@ impl Setting {
         match self {
             Self::Opacity => model::OPACITY,
             Self::TextSize => model::TEXT_SIZE,
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::Opacity => "background-opacity",
-            Self::TextSize => "text-size",
         }
     }
 
@@ -100,14 +86,12 @@ impl Setting {
     }
 }
 
-/// A percent slider: its value as shown, how it moves, and where its track is.
-struct Slider {
+/// A percent slider: the library's state, its value as shown, and whether it is being moved (the file still holds
+/// the value from before).
+struct PercentSlider {
+    state: Entity<SliderState>,
     value: u8,
-    /// While it moves, how; the file still holds the value from before.
-    adjusting: Option<Adjusting>,
-    /// The track where it was last laid out, to turn the pointer's position into a value.
-    track: Rc<Cell<Bounds<Pixels>>>,
-    focus: FocusHandle,
+    adjusting: bool,
 }
 
 /// The window's part in updates: the installation, if it runs from one, and where update threads send news.
@@ -128,7 +112,7 @@ pub struct Panel {
     /// How many widgets have a `monitor` of their own.
     own_displays: usize,
     /// The sliders of [`Setting::ALL`], in its order.
-    sliders: [Slider; 2],
+    sliders: [PercentSlider; 2],
     /// `[general] check_updates`.
     check_updates: bool,
     update: Update,
@@ -139,26 +123,27 @@ pub struct Panel {
     version: SharedString,
     /// The last problem, such as a configuration file that does not parse.
     note: Option<SharedString>,
-    _activation: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Panel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, updates: Updates) -> Self {
-        let activation = cx.observe_window_activation(window, |panel, window, cx| {
+        let mut subscriptions = vec![cx.observe_window_activation(window, |panel, window, cx| {
             let active = window.is_window_active();
             // The widgets are always on top; the window goes above them while it is used.
             ControlLink::keep_above_widgets(active);
-            // The file may have been edited elsewhere while the window was in the background.
             if active {
+                // The file may have been edited elsewhere while the window was in the background.
                 panel.load_config();
-                cx.notify();
+                panel.show_file_values(window, cx);
             } else {
-                // The button may come up in another window, or a held key with another window focused.
+                // A slider let go of in another window saves what it shows.
                 for setting in Setting::ALL {
-                    panel.finish(setting, cx);
+                    panel.finish(setting, window, cx);
                 }
             }
-        });
+            cx.notify();
+        })];
         let overlay = if platform::send_to_overlay(OverlayCommand::Hello) {
             // Settles when the answer arrives.
             Overlay::Running {
@@ -169,13 +154,39 @@ impl Panel {
             Overlay::NotRunning
         };
         let defaults = config::Config::default();
-        let slider = |setting: Setting, cx: &mut Context<Self>| Slider {
-            value: setting.in_config(&defaults),
-            adjusting: None,
-            track: Rc::new(Cell::new(Bounds::default())),
-            focus: cx.focus_handle(),
-        };
-        let sliders = Setting::ALL.map(|setting| slider(setting, cx));
+        let sliders = Setting::ALL.map(|setting| {
+            let range = setting.range();
+            let value = setting.in_config(&defaults);
+            let state = cx.new(|_| {
+                SliderState::new()
+                    .min(f32::from(range.min))
+                    .max(f32::from(range.max))
+                    .step(f32::from(range.step))
+                    .default_value(f32::from(value))
+            });
+            PercentSlider {
+                state,
+                value,
+                adjusting: false,
+            }
+        });
+        for setting in Setting::ALL {
+            let state = sliders[setting as usize].state.clone();
+            // A drag or a key previews on the widgets; letting go (or each key step) saves.
+            subscriptions.push(cx.subscribe_in(
+                &state,
+                window,
+                move |panel, _, event: &SliderEvent, window, cx| match event {
+                    SliderEvent::Change(value) => {
+                        panel.preview(setting, percent(value.start()), cx)
+                    }
+                    SliderEvent::Release(value) => {
+                        panel.preview(setting, percent(value.start()), cx);
+                        panel.finish(setting, window, cx);
+                    }
+                },
+            ));
+        }
         let installed = updates.updater.as_ref().map(Updater::version);
         let mut panel = Self {
             overlay,
@@ -194,9 +205,10 @@ impl Panel {
             updates,
             version: model::version_text(installed.as_deref()).into(),
             note: None,
-            _activation: activation,
+            _subscriptions: subscriptions,
         };
         panel.load_config();
+        panel.show_file_values(window, cx);
         // Once per opening of the window.
         panel.follow_check_setting();
         panel
@@ -207,7 +219,8 @@ impl Panel {
         self.update.installing()
     }
 
-    /// Reads `config.toml`, and lists the displays again, which may have changed too.
+    /// Reads `config.toml`, and lists the displays again, which may have changed too. A slider being moved keeps
+    /// its own value until it is saved.
     fn load_config(&mut self) {
         self.displays = platform::displays()
             .into_iter()
@@ -228,10 +241,9 @@ impl Panel {
                 self.monitor = config.general.monitor;
                 self.own_displays = model::own_displays(&config);
                 self.check_updates = config.general.check_updates;
-                // A moving slider keeps its own value until it is saved.
                 for setting in Setting::ALL {
-                    let slider = self.slider_mut(setting);
-                    if slider.adjusting.is_none() {
+                    let slider = &mut self.sliders[setting as usize];
+                    if !slider.adjusting {
                         slider.value = setting.in_config(&config);
                     }
                 }
@@ -241,14 +253,35 @@ impl Panel {
         }
     }
 
+    /// Puts the values read from the file on the sliders that are not being moved.
+    fn show_file_values(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for slider in &self.sliders {
+            if slider.adjusting {
+                continue;
+            }
+            let value = f32::from(slider.value);
+            slider.state.update(cx, |state, cx| {
+                if state.value().start() != value {
+                    state.set_value(value, window, cx);
+                }
+            });
+        }
+    }
+
     /// Takes news from the overlay. Returns `true` when the window should close.
-    pub fn on_event(&mut self, event: ControlEvent, cx: &mut Context<Self>) -> bool {
+    pub fn on_event(
+        &mut self,
+        event: ControlEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match event {
             ControlEvent::State { hidden, moving } => {
                 self.overlay = Overlay::Running { hidden, moving };
             }
             ControlEvent::ConfigChanged => {
                 self.load_config();
+                self.show_file_values(window, cx);
                 self.follow_check_setting();
             }
             // The overlay quits for the update; the window closes once the installer waits for it.
@@ -399,98 +432,23 @@ impl Panel {
         cx.notify();
     }
 
-    /// The Display section: a note while widgets have a display of their own, then a row per choice.
-    fn display_rows(&self, cx: &mut Context<Self>) -> (Option<Div>, Vec<Stateful<Div>>) {
-        let note = model::own_displays_note(self.own_displays).map(|note| {
-            div()
-                .mx(px(8.0))
-                .px(style::row_padding())
-                .pb(px(4.0))
-                .text_size(style::small_size())
-                .text_color(style::text_dim())
-                .child(note)
-        });
-        let rows = model::display_rows(&self.displays, self.monitor)
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let choice = row.choice;
-                choice_row(
-                    ("display", index),
-                    row,
-                    cx.listener(move |panel, _: &ClickEvent, _, cx| {
-                        panel.set_display(choice, cx);
-                    }),
-                )
-            })
-            .collect();
-        (note, rows)
-    }
-
-    fn slider(&self, setting: Setting) -> &Slider {
-        &self.sliders[setting as usize]
-    }
-
-    fn slider_mut(&mut self, setting: Setting) -> &mut Slider {
-        &mut self.sliders[setting as usize]
-    }
-
-    /// Shows `value` on the slider and on the widgets, without saving it.
+    /// Shows `value` on the slider's label and on the widgets, without saving it.
     fn preview(&mut self, setting: Setting, value: u8, cx: &mut Context<Self>) {
-        let slider = self.slider_mut(setting);
+        let slider = &mut self.sliders[setting as usize];
+        slider.adjusting = true;
         if value == slider.value {
             return;
         }
         slider.value = value;
-        // Without an overlay there is nothing to show it on; the value is saved when the slider stops.
+        // Without an overlay there is nothing to show it on; the value is saved when the slider is let go.
         let _ = platform::send_to_overlay(setting.preview(value));
         cx.notify();
     }
 
-    fn start_drag(
-        &mut self,
-        setting: Setting,
-        x: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let slider = self.slider_mut(setting);
-        window.focus(&slider.focus, cx);
-        slider.adjusting = Some(Adjusting::Mouse);
-        self.drag_to(setting, x, cx);
-        cx.notify();
-    }
-
-    fn drag_to(&mut self, setting: Setting, x: Pixels, cx: &mut Context<Self>) {
-        let track = self.slider(setting).track.get();
-        let value = setting.range().value_at(
-            f32::from(x),
-            f32::from(track.origin.x),
-            f32::from(track.size.width),
-        );
-        if let Some(value) = value {
-            self.preview(setting, value, cx);
-        }
-    }
-
-    fn step(&mut self, setting: Setting, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let keys = &event.keystroke;
-        let slider = self.slider_mut(setting);
-        let Some(value) = setting
-            .range()
-            .step(slider.value, &keys.key, keys.modifiers.shift)
-        else {
-            return;
-        };
-        slider.adjusting.get_or_insert(Adjusting::Keys);
-        self.preview(setting, value, cx);
-        cx.stop_propagation();
-    }
-
     /// Ends a move of a slider: saves its value into `config.toml` and tells the overlay what the file now holds.
-    fn finish(&mut self, setting: Setting, cx: &mut Context<Self>) {
-        let slider = self.slider_mut(setting);
-        if slider.adjusting.take().is_none() {
+    fn finish(&mut self, setting: Setting, window: &mut Window, cx: &mut Context<Self>) {
+        let slider = &mut self.sliders[setting as usize];
+        if !std::mem::take(&mut slider.adjusting) {
             return;
         }
         let value = slider.value;
@@ -499,246 +457,234 @@ impl Panel {
             .and_then(|path| setting.save(&path, value).map_err(|e| e.to_string()));
         // The file's value, which is the old one if the save failed.
         self.load_config();
+        self.show_file_values(window, cx);
         if let Err(e) = saved {
             self.note = Some(e.into());
         }
         // Also without a saved value, so the overlay goes back to what the file holds.
-        let _ = platform::send_to_overlay(setting.saved(self.slider(setting).value));
+        let _ = platform::send_to_overlay(setting.saved(self.sliders[setting as usize].value));
         cx.notify();
     }
 
     /// The title, the version, and the overlay's state, with *Quit Pitot* on the right. It stays in view while the
     /// sections below it scroll.
-    fn header(&self, quit: Stateful<Div>) -> Div {
+    fn header(&self, cx: &mut Context<Self>) -> Div {
         let dot = if self.overlay.is_running() {
             style::running()
         } else {
             style::stopped()
         };
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap_1()
+        let title = v_flex()
+            .gap(px(4.0))
             .child(
-                div()
-                    .flex()
+                h_flex()
                     .items_baseline()
-                    .gap_2()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .text_size(style::title_size())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child("Pitot"),
                     )
-                    .child(
-                        div()
-                            .text_size(style::small_size())
-                            .text_color(style::text_dim())
-                            .child(self.version.clone()),
-                    ),
+                    .child(dim_text(self.version.clone())),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                h_flex()
+                    .gap(px(8.0))
                     .text_size(style::small_size())
                     .text_color(style::text_dim())
                     .child(div().size(px(8.0)).rounded_full().bg(dot))
                     .child(self.overlay.status()),
             );
-        div()
-            .flex()
+        let quit = Button::new("quit")
+            .label("Quit Pitot")
+            .outline()
+            .small()
+            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                crate::app::save_placement(window);
+                platform::send_to_overlay(OverlayCommand::Quit);
+                cx.quit();
+            }));
+        h_flex()
             .items_start()
             .justify_between()
             .px(style::gutter())
             .pt(style::gutter())
-            .pb(px(8.0))
+            .pb(px(12.0))
             .child(title)
             .child(quit)
     }
 
-    fn overlay_rows(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    fn overlay_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match self.overlay {
             Overlay::Running { hidden, moving } => vec![
-                switch_row(
-                    "show",
+                setting_row(
                     "Show widgets",
                     Some("Off hides every widget until you turn it on again".into()),
-                    !hidden,
-                    true,
-                    // A click flips the switch: hidden widgets show.
-                    cx.listener(move |panel, _: &ClickEvent, _, cx| panel.set_shown(hidden, cx)),
+                    Switch::new("show").checked(!hidden).on_click(cx.listener(
+                        |panel, on: &bool, _, cx| panel.set_shown(*on, cx),
+                    )),
                 ),
-                switch_row(
-                    "move",
+                setting_row(
                     "Move widgets",
-                    Some("Drag widgets with the mouse; their places are saved".into()),
-                    moving,
-                    true,
-                    cx.listener(move |panel, _: &ClickEvent, _, cx| panel.set_moving(!moving, cx)),
+                    Some("Drag widgets with the mouse; they snap to the screen's edges and to each other, and their places are saved".into()),
+                    Switch::new("move").checked(moving).on_click(cx.listener(
+                        |panel, on: &bool, _, cx| panel.set_moving(*on, cx),
+                    )),
                 ),
             ],
-            Overlay::NotRunning | Overlay::Starting => vec![button_row(
-                "start",
-                "Start the overlay",
-                None,
-                self.overlay == Overlay::NotRunning && !self.installing(),
-                cx.listener(|panel, _: &ClickEvent, _, cx| panel.start_overlay(cx)),
-            )],
+            Overlay::NotRunning | Overlay::Starting => vec![
+                setting_row(
+                    "The overlay is not running",
+                    Some("Starts it with the widgets of config.toml".into()),
+                    Button::new("start")
+                        .label("Start")
+                        .primary()
+                        .small()
+                        .disabled(self.overlay != Overlay::NotRunning || self.installing())
+                        .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
+                            panel.start_overlay(cx)
+                        })),
+                ),
+            ],
         }
     }
 
-    /// A setting's row: its label and percent, a line of detail, and a slider that previews on the widgets while it
-    /// moves and saves when it stops. A click or drag sets it; with the focus, the arrow keys (Shift for a page),
-    /// Page Up and Page Down, Home and End step it.
-    fn slider_row(&self, setting: Setting, window: &Window, cx: &mut Context<Self>) -> Div {
-        let state = self.slider(setting);
-        let fraction = setting.range().fraction(state.value);
-        let focused = state.focus.is_focused(window);
-        let knob = style::slider_knob();
-        let track = Rc::clone(&state.track);
-        let panel = cx.entity();
-        let slider = div()
-            .id(setting.id())
-            .track_focus(&state.focus)
-            .w_full()
-            .py(px(10.0))
-            // The knob stays inside the row at both ends.
-            .px(knob / 2.0)
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |panel, event: &MouseDownEvent, window, cx| {
-                    panel.start_drag(setting, event.position.x, window, cx);
-                }),
-            )
-            .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, _, cx| {
-                panel.step(setting, event, cx);
-            }))
-            .on_key_up(cx.listener(move |panel, _: &KeyUpEvent, _, cx| {
-                if panel.slider(setting).adjusting == Some(Adjusting::Keys) {
-                    panel.finish(setting, cx);
-                }
-            }))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(style::slider_height())
-                    .rounded_full()
-                    .bg(style::switch_off())
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .h_full()
-                            .w(relative(fraction))
-                            .rounded_full()
-                            .bg(style::accent()),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top((style::slider_height() - knob) / 2.0)
-                            .left(relative(fraction))
-                            .ml(-knob / 2.0)
-                            .size(knob)
-                            .rounded_full()
-                            .bg(style::knob())
-                            .when(focused, |k| k.border_2().border_color(style::accent())),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, _| track.set(bounds),
-                            move |_, _, window, _| follow_drag(&panel, setting, window),
-                        )
-                        .absolute()
-                        .size_full(),
-                    ),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .mx(px(8.0))
-            .px(style::row_padding())
-            .py(style::row_padding())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(setting.label())
-                    .child(
-                        div()
-                            .text_color(style::text_dim())
-                            .child(format!("{}%", state.value)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(style::small_size())
-                    .text_color(style::text_dim())
-                    .child(setting.detail()),
-            )
-            .child(slider)
-    }
-
-    /// The install button, while a downloaded update waits.
-    fn update_banner(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let label = self.update.button()?;
-        Some(button_row(
-            "update",
-            label,
-            Some("Restarts the overlay and this window".into()),
-            true,
-            cx.listener(|panel, _: &ClickEvent, _, cx| panel.install_update(cx)),
-        ))
-    }
-
-    /// The update checks' switch, which always says what a check sends and where.
-    fn update_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let on = self.check_updates;
-        switch_row(
-            "check-updates",
-            "Check for updates",
-            Some(model::UPDATE_DISCLOSURE.into()),
-            on,
-            !self.installing(),
-            cx.listener(move |panel, _: &ClickEvent, _, cx| panel.set_check_updates(!on, cx)),
-        )
-    }
-
-    /// What the last check found, below the switch.
-    fn update_status(&self) -> Option<Div> {
-        let line = self.update.line()?;
-        Some(
+    /// The Display section: a note while widgets have a display of their own, then a row per choice. A click
+    /// anywhere on a row chooses it.
+    fn display_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let note = model::own_displays_note(self.own_displays).map(|note| {
             div()
-                .mx(px(8.0))
                 .px(style::row_padding())
+                .py(px(10.0))
                 .text_size(style::small_size())
                 .text_color(style::text_dim())
-                .child(line),
+                .child(note)
+                .into_any_element()
+        });
+        let rows = model::display_rows(&self.displays, self.monitor)
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let choice = row.choice;
+                let usable = row.usable;
+                let radio = Radio::new(("display-radio", index))
+                    .checked(row.chosen)
+                    .disabled(!usable)
+                    .tab_stop(false)
+                    .on_click(
+                        cx.listener(move |panel, _: &bool, _, cx| panel.set_display(choice, cx)),
+                    );
+                let detail = (!row.detail.is_empty()).then(|| row.detail.into());
+                let text = text_block(row.label.into(), detail);
+                let line = h_flex()
+                    .id(("display", index))
+                    .gap(px(12.0))
+                    .px(style::row_padding())
+                    .py(px(10.0))
+                    .child(radio)
+                    .child(text)
+                    .when(row.chosen, |line| line.bg(style::chosen()));
+                if usable {
+                    line.cursor_pointer()
+                        .hover(|s| s.bg(style::hover()))
+                        .active(|s| s.bg(style::pressed()))
+                        .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
+                            panel.set_display(choice, cx)
+                        }))
+                        .into_any_element()
+                } else {
+                    line.opacity(0.4).into_any_element()
+                }
+            });
+        note.into_iter().chain(rows).collect()
+    }
+
+    /// A setting's row: its label and percent, a line of detail, and a slider that previews on the widgets while it
+    /// moves and saves when it is let go. With the focus, the arrow keys step it.
+    fn slider_row(&self, setting: Setting) -> AnyElement {
+        let slider = &self.sliders[setting as usize];
+        v_flex()
+            .gap(px(2.0))
+            .px(style::row_padding())
+            .py(px(10.0))
+            .child(
+                h_flex().justify_between().child(setting.label()).child(
+                    div()
+                        .text_color(style::text_dim())
+                        .child(format!("{}%", slider.value)),
+                ),
+            )
+            .child(small_dim(setting.detail()))
+            .child(
+                div().pt(px(8.0)).child(
+                    Slider::new(&slider.state)
+                        .horizontal()
+                        .accessibility_label(setting.label()),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The update checks' switch, which always says what a check sends and where, and what the last check found.
+    fn update_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let switch = setting_row(
+            "Check for updates",
+            Some(model::UPDATE_DISCLOSURE.into()),
+            Switch::new("check-updates")
+                .checked(self.check_updates)
+                .disabled(self.installing())
+                .on_click(cx.listener(|panel, on: &bool, _, cx| panel.set_check_updates(*on, cx))),
+        );
+        let status = self.update.line().map(|line| {
+            div()
+                .px(style::row_padding())
+                .py(px(10.0))
+                .text_size(style::small_size())
+                .text_color(style::text_dim())
+                .child(line)
+                .into_any_element()
+        });
+        std::iter::once(switch).chain(status).collect()
+    }
+
+    /// The install button, while a downloaded update waits: above the sections, in the accent.
+    fn update_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let label = self.update.button()?;
+        Some(
+            v_flex()
+                .gap(px(4.0))
+                .px(style::gutter())
+                .pb(px(12.0))
+                .child(
+                    Button::new("update")
+                        .label(label)
+                        .primary()
+                        .w_full()
+                        .on_click(
+                            cx.listener(|panel, _: &ClickEvent, _, cx| panel.install_update(cx)),
+                        ),
+                )
+                .child(small_dim("Restarts the overlay and this window")),
         )
     }
 
-    fn widget_rows(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    fn widget_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         model::widgets()
             .iter()
             .zip(self.enabled.iter().copied())
             .enumerate()
             .map(|(index, (widget, on))| {
                 let name = widget.name;
-                switch_row(
-                    ("widget", index),
+                setting_row(
                     widget.label,
                     None,
-                    on,
-                    true,
-                    cx.listener(move |panel, _: &ClickEvent, _, cx| {
-                        panel.set_widget(name, !on, cx);
-                    }),
+                    Switch::new(("widget", index))
+                        .checked(on)
+                        .accessibility_label(widget.label)
+                        .on_click(cx.listener(move |panel, on: &bool, _, cx| {
+                            panel.set_widget(name, *on, cx)
+                        })),
                 )
             })
             .collect()
@@ -746,73 +692,52 @@ impl Panel {
 }
 
 impl Render for Panel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let overlay_rows = self.overlay_rows(cx);
-        let (display_note, display_rows) = self.display_rows(cx);
-        let slider_rows = Setting::ALL.map(|setting| self.slider_row(setting, window, cx));
-        let widget_rows = self.widget_rows(cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = self.header(cx);
         let update_banner = self.update_banner(cx);
-        let update_row = self.update_row(cx);
-        let update_status = self.update_status();
-        let quit = div()
-            .id("quit")
-            .px(px(14.0))
-            .py(px(6.0))
-            .rounded(style::radius())
-            .border_1()
-            .border_color(style::border())
-            .cursor_pointer()
-            .hover(|s| s.bg(style::row_hover()))
-            .active(|s| s.bg(style::row_pressed()))
-            .child("Quit Pitot")
-            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
-                crate::app::save_placement(window);
-                platform::send_to_overlay(OverlayCommand::Quit);
-                cx.quit();
-            }));
+        let overlay = card(self.overlay_rows(cx));
+        let display = card(self.display_rows(cx));
+        let appearance = card(Setting::ALL.map(|setting| self.slider_row(setting)).into());
+        let widgets = card(self.widget_rows(cx));
+        let updates = card(self.update_rows(cx));
         // The sections scroll when they do not fit; the header, the update button, and a problem stay above them.
-        let sections = div()
-            .id("panel")
+        let sections = v_flex()
+            .id("sections")
             .flex_1()
             .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
+            .pb(style::gutter())
             .child(section("Overlay"))
-            .children(overlay_rows)
+            .child(overlay)
             .child(section("Display"))
-            .children(display_note)
-            .children(display_rows)
+            .child(display)
             .child(section("Appearance"))
-            .children(slider_rows)
+            .child(appearance)
             .child(section("Widgets"))
-            .children(widget_rows)
+            .child(widgets)
             .child(section("Updates"))
-            .child(update_row)
-            .children(update_status)
-            .child(div().h(style::gutter()));
-        let top = div()
-            .flex()
-            .flex_col()
-            .pb(px(4.0))
+            .child(updates)
+            .overflow_y_scrollbar();
+        let top = v_flex()
             .border_b_1()
-            .border_color(style::border())
-            .child(self.header(quit))
+            .border_color(style::line())
+            .child(header)
             .children(update_banner)
             .when_some(self.note.clone(), |top, note| {
+                // A parse error of the file points at its column with a line of carets, which only lines up in a
+                // monospace font.
+                let multiline = note.contains('\n');
                 top.child(
                     div()
                         .px(style::gutter())
-                        .pb(px(4.0))
+                        .pb(px(12.0))
                         .text_size(style::small_size())
                         .text_color(style::stopped())
+                        .when(multiline, |note| note.font_family(style::MONO_FONT))
                         .child(note),
                 )
             });
-        div()
+        v_flex()
             .size_full()
-            .flex()
-            .flex_col()
             .bg(style::background())
             .text_color(style::text())
             .font_family(style::FONT)
@@ -822,187 +747,75 @@ impl Render for Panel {
     }
 }
 
-/// While `setting`'s slider is dragged, follows the pointer anywhere (the window has the mouse captured until the
-/// button comes up) and saves when the button comes up. Registered for the next frame, as the window's own
-/// listeners are.
-fn follow_drag(panel: &Entity<Panel>, setting: Setting, window: &mut Window) {
-    let dragging = move |panel: &Entity<Panel>, cx: &App| {
-        panel.read(cx).slider(setting).adjusting == Some(Adjusting::Mouse)
-    };
-    let moves = panel.clone();
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-        if phase != DispatchPhase::Bubble || !dragging(&moves, cx) {
-            return;
-        }
-        moves.update(cx, |panel, cx| {
-            if event.pressed_button == Some(MouseButton::Left) {
-                panel.drag_to(setting, event.position.x, cx);
-            } else {
-                // The button came up where the window did not see it.
-                panel.finish(setting, cx);
-            }
-        });
-    });
-    let ups = panel.clone();
-    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && dragging(&ups, cx)
-        {
-            ups.update(cx, |panel, cx| panel.finish(setting, cx));
-        }
-    });
+/// A slider's value as a whole percent.
+fn percent(value: f32) -> u8 {
+    value.round().clamp(0.0, f32::from(u8::MAX)) as u8
 }
 
+/// A section's title above its card: small and grey, in sentence case.
 fn section(title: &'static str) -> Div {
     div()
         .px(style::gutter())
-        .pt(px(12.0))
-        .pb(px(4.0))
+        .pt(px(20.0))
+        .pb(px(8.0))
         .text_size(style::small_size())
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(style::text_dim())
         .child(title)
 }
 
-/// A clickable row with a label, an optional line of detail, and a switch on the right.
-fn switch_row(
-    id: impl Into<ElementId>,
+/// A section's rows on a card, a divider between each two.
+fn card(rows: Vec<AnyElement>) -> Div {
+    let mut card = v_flex()
+        .mx(style::gutter())
+        .rounded(style::radius())
+        .bg(style::card())
+        .overflow_hidden();
+    for (n, row) in rows.into_iter().enumerate() {
+        if n > 0 {
+            card = card.child(div().mx(style::row_padding()).h(px(1.0)).bg(style::line()));
+        }
+        card = card.child(row);
+    }
+    card
+}
+
+/// A row of a card: a label with an optional line of detail on the left, and its control on the right.
+fn setting_row(
     label: &'static str,
     detail: Option<SharedString>,
-    on: bool,
-    usable: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    row(id, usable, on_click)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(label)
-                .when_some(detail, |text, detail| {
-                    text.child(
-                        div()
-                            .text_size(style::small_size())
-                            .text_color(style::text_dim())
-                            .child(detail),
-                    )
-                }),
-        )
-        .child(switch(on, usable))
-}
-
-/// One of a set of choices: a label, a line of detail, and a round mark on the right, filled for the chosen one,
-/// whose row is tinted too. A row that is not `usable` is dimmed and does nothing.
-fn choice_row(
-    id: impl Into<ElementId>,
-    choice: model::DisplayRow,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let chosen = choice.chosen;
-    let mark = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(style::slider_knob())
-        .rounded_full()
-        .border_2()
-        .border_color(if chosen {
-            style::accent()
-        } else {
-            style::switch_off()
-        })
-        .when(chosen, |mark| {
-            mark.child(div().size(px(8.0)).rounded_full().bg(style::accent()))
-        });
-    row(id, choice.usable, on_click)
-        .when(chosen, |row| row.bg(style::row_chosen()))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(choice.label)
-                .when(!choice.detail.is_empty(), |text| {
-                    text.child(
-                        div()
-                            .text_size(style::small_size())
-                            .text_color(style::text_dim())
-                            .child(choice.detail),
-                    )
-                }),
-        )
-        .child(mark)
-}
-
-/// A clickable row with a label in the accent color and an optional line of detail.
-fn button_row(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    detail: Option<SharedString>,
-    usable: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    row(id, usable, on_click).child(
-        div()
-            .flex()
-            .flex_col()
-            .child(div().text_color(style::accent()).child(label.into()))
-            .when_some(detail, |text, detail| {
-                text.child(
-                    div()
-                        .text_size(style::small_size())
-                        .text_color(style::text_dim())
-                        .child(detail),
-                )
-            }),
-    )
-}
-
-fn row(
-    id: impl Into<ElementId>,
-    usable: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let row = div()
-        .id(id)
-        .flex()
-        .items_center()
+    control: impl IntoElement,
+) -> AnyElement {
+    h_flex()
         .justify_between()
-        .gap_4()
-        .mx(px(8.0))
+        .gap(px(16.0))
         .px(style::row_padding())
-        .py(style::row_padding())
-        .rounded(style::radius());
-    if usable {
-        row.cursor_pointer()
-            .hover(|s| s.bg(style::row_hover()))
-            .active(|s| s.bg(style::row_pressed()))
-            .on_click(on_click)
-    } else {
-        row.opacity(style::DISABLED_OPACITY)
-    }
+        .py(px(10.0))
+        .child(text_block(label.into(), detail))
+        .child(div().flex_none().child(control))
+        .into_any_element()
 }
 
-/// A pill with a knob: right and blue when on.
-fn switch(on: bool, usable: bool) -> Div {
-    let track = if on {
-        style::accent()
-    } else {
-        style::switch_off()
-    };
+/// A label and, below it, an optional line of detail.
+fn text_block(label: SharedString, detail: Option<SharedString>) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .child(label)
+        .when_some(detail, |text, detail| text.child(small_dim(detail)))
+}
+
+fn small_dim(text: impl Into<SharedString>) -> Div {
     div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(style::switch_width())
-        .h(style::switch_height())
-        .p(px(2.0))
-        .rounded_full()
-        .bg(track)
-        .when(on, |s| s.justify_end())
-        .when(!usable, |s| s.opacity(style::DISABLED_OPACITY))
-        .child(div().size(px(16.0)).rounded_full().bg(style::knob()))
+        .text_size(style::small_size())
+        .text_color(style::text_dim())
+        .child(text.into())
+}
+
+fn dim_text(text: SharedString) -> Div {
+    div()
+        .text_size(style::small_size())
+        .text_color(style::text_dim())
+        .child(text)
 }

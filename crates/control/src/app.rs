@@ -5,6 +5,7 @@ use gpui::{
     App, AppContext as _, Bounds, Pixels, TitlebarOptions, Window, WindowBounds, WindowKind,
     WindowOptions, point, px, size,
 };
+use gpui_component::Root;
 use pitot_overlay::config;
 use pitot_overlay::platform::{self, ControlLink, SingleInstance};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -35,6 +36,9 @@ pub fn run() {
     };
 
     gpui_platform::application().run(move |cx: &mut App| {
+        // The component library first, then its theme set to the window's look.
+        gpui_component::init(cx);
+        style::apply(cx);
         let (bounds, display_id) = initial_bounds(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -51,12 +55,13 @@ pub fn run() {
             display_id,
             ..Default::default()
         };
+        let mut panel = None;
         let opened = cx.open_window(options, |window, cx| {
             if let Some(hwnd) = hwnd(window) {
                 ControlLink::set_window(hwnd);
             }
-            let panel = cx.new(|cx| Panel::new(window, cx, updates));
-            let closing = panel.clone();
+            let view = cx.new(|cx| Panel::new(window, cx, updates));
+            let closing = view.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 // Closing while the overlay quits for an update would leave neither running.
                 if closing.read(cx).installing() {
@@ -65,9 +70,11 @@ pub fn run() {
                 save_placement(window);
                 true
             });
-            panel
+            panel = Some(view.clone());
+            // The component library's root: it hosts the controls' focus, tooltips, and popups.
+            cx.new(|cx| Root::new(view, window, cx))
         });
-        let Ok(handle) = opened else {
+        let (Ok(handle), Some(panel)) = (opened, panel) else {
             cx.quit();
             return;
         };
@@ -77,11 +84,13 @@ pub fn run() {
             .unwrap_or(false);
         ControlLink::keep_above_widgets(active);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let overlay_panel = panel.clone();
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
                 let close = handle
-                    .update(cx, |panel, window, cx| {
-                        let close = panel.on_event(event, cx);
+                    .update(cx, |_, window, cx| {
+                        let close =
+                            overlay_panel.update(cx, |panel, cx| panel.on_event(event, window, cx));
                         if close {
                             save_placement(window);
                         }
@@ -98,8 +107,8 @@ pub fn run() {
         cx.spawn(async move |cx| {
             while let Some(event) = update_events.next().await {
                 let close = handle
-                    .update(cx, |panel, window, cx| {
-                        let close = panel.on_update(event, cx);
+                    .update(cx, |_, window, cx| {
+                        let close = panel.update(cx, |panel, cx| panel.on_update(event, cx));
                         if close {
                             save_placement(window);
                         }

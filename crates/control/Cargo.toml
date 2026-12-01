@@ -20,6 +20,11 @@ gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, fe
 # GPUI's Windows platform, which the snapshot keeps in a crate of its own. Its default feature only matters on the
 # web.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", default-features = false }
+# The window's controls and theme (switches, sliders, radio buttons, buttons, scrollbars): the component library of
+# GPUI Kit (Longbridge, Apache-2.0), on the same `gpui-pre` snapshot. Taken directly rather than through the
+# `gpui-kit` umbrella crate, which would turn on GPUI platform features (runtime shader compilation) for the whole
+# executable, the overlay's GPUI included. Pinned: it moves with the snapshot.
+gpui-component = { version = "=0.10.0", default-features = false }
 # Both already in gpui's tree: a channel from the link thread to the UI, and the window's HWND.
 futures = "0.3"
 raw-window-handle = "0.6"
